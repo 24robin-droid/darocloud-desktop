@@ -1,0 +1,324 @@
+# Builds the branded DaroCloud desktop client for Windows from an upstream
+# nextcloud/desktop release tag, signs it and publishes a GitHub release.
+#
+# - Weekly: checks for a new upstream stable release and builds only then.
+# - By hand: Actions > Build > Run workflow (optional upstream tag, e.g. v35.0.5).
+#
+# Secrets (optional; without them the build is unsigned):
+#   CODESIGN_PFX_BASE64    base64 of the .pfx made by scripts/new-codesign-cert.ps1
+#   CODESIGN_PFX_PASSWORD  its password
+name: Build
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Upstream nextcloud/desktop tag (empty = latest stable release)"
+        required: false
+        default: ""
+      force:
+        description: "Build even when a release for this upstream tag exists"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      release: ${{ steps.resolve.outputs.release }}
+      build: ${{ steps.resolve.outputs.build }}
+    steps:
+      - name: Resolve upstream tag and our release name
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ github.event.inputs.upstream_tag }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-}"
+          if [ -z "$tag" ]; then
+            tag=$(gh api repos/nextcloud/desktop/releases/latest --jq .tag_name)
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected upstream tag '$tag' (want vX.Y.Z)"; exit 1
+          fi
+          # Our releases are named <upstream>-dc<n>; n goes up for rebuilds of the same upstream tag.
+          existing=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[].tag_name' | grep -c "^${tag}-dc" || true)
+          build=true
+          if [ "$existing" -gt 0 ] && [ "${FORCE:-false}" != "true" ]; then
+            build=false
+          fi
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "$existing" -eq 0 ]; then build=true; fi
+          release="${tag}-dc$((existing + 1))"
+          echo "Upstream $tag, existing builds $existing, build=$build, release=$release"
+          { echo "tag=$tag"; echo "release=$release"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 300
+    env:
+      UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
+      RELEASE_TAG: ${{ needs.check.outputs.release }}
+      CRAFT_TARGET: windows-msvc2022_64-cl
+      CRAFT_MASTER_LOCATION: ${{ github.workspace }}\CraftMaster
+      CRAFT_MASTER_CONFIG: ${{ github.workspace }}\craftmaster.ini
+      CRAFT_ROOT: ${{ github.workspace }}\windows-msvc2022_64-cl
+      SRC: ${{ github.workspace }}\src
+      BUILD_DIR: ${{ github.workspace }}\build
+      INSTALL_DIR: ${{ github.workspace }}\install
+      COLLECT_DIR: ${{ github.workspace }}\collect
+      OUT_DIR: ${{ github.workspace }}\out
+      PYTHON_VERSION: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: branding-repo
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Get upstream source and apply DaroCloud branding
+        shell: pwsh
+        run: |
+          git -c advice.detachedHead=false clone -q --depth 1 --branch $env:UPSTREAM_TAG https://github.com/nextcloud/desktop.git $env:SRC
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python branding-repo\scripts\apply-branding.py $env:SRC
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "$env:SRC\craftmaster.ini" $env:CRAFT_MASTER_CONFIG
+          git -C $env:SRC --no-pager diff --stat
+
+      # Craft steps follow upstream .github/workflows/windows-build-and-test.yml
+      - name: Resolve Craft dependency revisions
+        id: craft-revisions
+        shell: pwsh
+        run: |
+          function configValue($key) {
+              $escapedKey = [regex]::Escape($key)
+              $m = @(Select-String -Path $env:CRAFT_MASTER_CONFIG -Pattern "^\s*$escapedKey\s*=\s*(.+?)\s*$")
+              if ($m.Count -ne 1) { throw "Expected exactly one $key value in craftmaster.ini." }
+              return $m[0].Matches[0].Groups[1].Value.Trim()
+          }
+          function remoteRevision($repository, $ref) {
+              $revision = git ls-remote $repository $ref
+              if ($LASTEXITCODE -ne 0 -or !$revision) { throw "Could not resolve $ref from $repository." }
+              return ($revision -split '\s+')[0]
+          }
+          $craftRevision = configValue "CraftRevision"
+          $kdeRef = configValue "craft/craft-blueprints-kde.revision"
+          $ncRef = configValue "craft/craft-blueprints-nextcloud.revision"
+          $kdeRev = remoteRevision "https://github.com/nextcloud/craft-blueprints-kde.git" "refs/heads/$kdeRef"
+          $ncRev = remoteRevision "https://github.com/nextcloud/craft-blueprints-nextcloud.git" "refs/heads/$ncRef"
+          @(
+              "kde_ref=$kdeRef"
+              "nextcloud_ref=$ncRef"
+              "key=$craftRevision-$kdeRev-$ncRev"
+          ) | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Restore Craft dependencies
+        id: craft-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.CRAFT_MASTER_LOCATION }}
+            ${{ github.workspace }}\craft-clone
+            ${{ env.CRAFT_ROOT }}
+          key: ${{ runner.os }}-craft-v1-${{ env.CRAFT_TARGET }}-python-${{ env.PYTHON_VERSION }}-${{ steps.craft-revisions.outputs.key }}
+
+      - name: Install Craft with the Nextcloud client dependencies
+        if: steps.craft-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          & cmd /C "git clone -q --depth=1 https://github.com/KDE/craftmaster.git $env:CRAFT_MASTER_LOCATION 2>&1"
+          function craft() {
+              python "$env:CRAFT_MASTER_LOCATION\CraftMaster.py" --config $env:CRAFT_MASTER_CONFIG --target $env:CRAFT_TARGET -c $args
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          craft --add-blueprint-repository "https://github.com/nextcloud/craft-blueprints-kde.git|${{ steps.craft-revisions.outputs.kde_ref }}|"
+          craft --add-blueprint-repository "https://github.com/nextcloud/craft-blueprints-nextcloud.git|${{ steps.craft-revisions.outputs.nextcloud_ref }}|"
+          craft craft
+          craft --install-deps nextcloud-client
+
+      - name: Save Craft dependencies
+        if: steps.craft-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.CRAFT_MASTER_LOCATION }}
+            ${{ github.workspace }}\craft-clone
+            ${{ env.CRAFT_ROOT }}
+          key: ${{ runner.os }}-craft-v1-${{ env.CRAFT_TARGET }}-python-${{ env.PYTHON_VERSION }}-${{ steps.craft-revisions.outputs.key }}
+
+      - name: Install Inkscape and WiX 3.14
+        shell: pwsh
+        run: |
+          choco install inkscape -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $wix = "${{ github.workspace }}\wix"
+          New-Item -ItemType Directory -Force "$wix\bin" | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip" -OutFile "$env:RUNNER_TEMP\wix.zip"
+          Expand-Archive "$env:RUNNER_TEMP\wix.zip" -DestinationPath "$wix\bin" -Force
+          "WIX=$wix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "WIX_SDK_PATH=$wix\bin\sdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "C:\Program Files\Inkscape\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$env:CRAFT_ROOT\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$env:CRAFT_ROOT\dev-utils\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure, build and install
+        shell: pwsh
+        run: |
+          $png2ico = Get-ChildItem -Path $env:CRAFT_ROOT -Recurse -Filter png2ico.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          $extra = @()
+          if ($png2ico) { $extra += "-DPng2Ico_EXECUTABLE=$($png2ico.FullName)" } else { Write-Warning "png2ico not found; icons may be missing from the exe" }
+          $buildNo = "${{ github.run_number }}"
+          cmake -S $env:SRC -B $env:BUILD_DIR -G Ninja `
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo `
+            "-DCMAKE_INSTALL_PREFIX=$env:INSTALL_DIR" `
+            "-DCMAKE_PREFIX_PATH=$env:CRAFT_ROOT" `
+            -DBUILD_TESTING=OFF -DWITH_CRASHREPORTER=OFF -DBUILD_UPDATER=OFF -DBUILD_WIN_MSI=ON `
+            "-DMIRALL_VERSION_SUFFIX=" "-DMIRALL_VERSION_BUILD=$buildNo" `
+            "-DWIX_SDK_PATH=$env:WIX_SDK_PATH" @extra
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build $env:BUILD_DIR --target install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Mirrors nextcloud/client-building single-build-installer-collect.bat (flat folder, exe at the root)
+      - name: Collect files for the installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $c = $env:COLLECT_DIR; $i = $env:INSTALL_DIR; $craft = $env:CRAFT_ROOT
+          New-Item -ItemType Directory -Force $c | Out-Null
+          if (Test-Path "$i\i18n") { Copy-Item "$i\i18n" $c -Recurse -Force }
+          Copy-Item "$i\bin\*" $c -Recurse -Force
+          $excl = Get-ChildItem "$i\config" -Recurse -Filter sync-exclude.lst | Select-Object -First 1
+          if ($excl) { Copy-Item $excl.FullName $c -Force }
+          $ico = "$env:BUILD_DIR\src\gui\darocloud.ico"
+          if (Test-Path $ico) { Copy-Item $ico "$c\darocloud.ico" -Force } else { Copy-Item "$env:SRC\admin\win\nsi\installer.ico" "$c\darocloud.ico" -Force }
+          $targets = @("darocloud.exe", "darocloud_csync.dll", "darocloudcmd.exe", "darocloudsync.dll") | ForEach-Object { "$c\$_" } | Where-Object { Test-Path $_ }
+          & windeployqt --compiler-runtime --qmldir "$env:SRC\src" --release --force --verbose 1 @targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item "$c\bearer" -Recurse -Force -ErrorAction SilentlyContinue
+          Copy-Item "$env:SRC\admin\win\nsi\qt.conf" $c -Force
+          $dlls = @("freetype.dll", "libcrypto-3*.dll", "libssl-3*.dll", "libp11.dll", "kdsingleapplication-qt6.dll", "zlib1.dll",
+                    "KF6Archive.dll", "bz2.dll", "liblzma.dll", "zstd.dll", "pcre2-16.dll", "libpng16.dll", "harfbuzz.dll",
+                    "jpeg62.dll", "brotlicommon.dll", "brotlidec.dll", "libsqlite.dll", "b2-1.dll")
+          foreach ($d in $dlls) {
+            $found = Get-ChildItem "$craft\bin" -Filter $d -ErrorAction SilentlyContinue
+            if (-not $found) { Write-Warning "Not found in craft\bin: $d"; continue }
+            $found | ForEach-Object { Copy-Item $_.FullName $c -Force }
+          }
+          New-Item -ItemType Directory -Force "$c\tls" | Out-Null
+          Copy-Item "$craft\plugins\tls\qopensslbackend.dll" "$c\tls\" -Force
+          Copy-Item "$env:VCToolsRedistDir\x64\Microsoft.VC143.CRT\*" $c -Force
+          if (Test-Path "$env:VCToolsRedistDir\x64\Microsoft.VC143.OpenMP") { Copy-Item "$env:VCToolsRedistDir\x64\Microsoft.VC143.OpenMP\*" $c -Force }
+          Remove-Item "$c\vc*redist*.exe" -Force -ErrorAction SilentlyContinue
+          if (-not (Test-Path "$c\darocloud.exe")) { throw "darocloud.exe missing from the collect folder" }
+          Get-ChildItem $c | Select-Object Name, Length | Format-Table -AutoSize | Out-String -Width 200
+
+      - name: Load code-signing certificate
+        id: cert
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.CODESIGN_PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.CODESIGN_PFX_PASSWORD }}
+        run: |
+          if (-not $env:PFX_B64) { Write-Warning "No CODESIGN_PFX_BASE64 secret: the build stays unsigned."; "sign=false" >> $env:GITHUB_OUTPUT; exit 0 }
+          $pfx = "$env:RUNNER_TEMP\codesign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64))
+          "PFX_PATH=$pfx" >> $env:GITHUB_ENV
+          "sign=true" >> $env:GITHUB_OUTPUT
+
+      - name: Sign binaries
+        if: steps.cert.outputs.sign == 'true'
+        shell: pwsh
+        env:
+          PFX_PASSWORD: ${{ secrets.CODESIGN_PFX_PASSWORD }}
+        run: |
+          # Only our own binaries; third-party DLLs keep their own (or no) signature.
+          $files = Get-ChildItem $env:COLLECT_DIR -Recurse -Include "darocloud*.exe", "darocloud*.dll", "*cfapi*.dll" |
+            Where-Object { -not (Get-AuthenticodeSignature $_.FullName).SignerCertificate }
+          foreach ($f in $files) {
+            signtool sign /fd sha256 /f $env:PFX_PATH /p $env:PFX_PASSWORD /tr http://timestamp.digicert.com /td sha256 /d "DaroCloud" /du https://darocloud.com $f.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $helper = Get-ChildItem "$env:INSTALL_DIR\msi" -Filter "NCMsiHelper*.dll" -ErrorAction SilentlyContinue
+          foreach ($f in $helper) {
+            signtool sign /fd sha256 /f $env:PFX_PATH /p $env:PFX_PASSWORD /tr http://timestamp.digicert.com /td sha256 $f.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build the MSI
+        shell: cmd
+        run: |
+          cd /d "%INSTALL_DIR%\msi"
+          call make-msi.bat "%COLLECT_DIR%"
+          if errorlevel 1 exit /b 1
+          if not exist "%OUT_DIR%" mkdir "%OUT_DIR%"
+          for %%f in (*.msi) do copy /y "%%f" "%OUT_DIR%\DaroCloud-%RELEASE_TAG:~1%-x64.msi"
+
+      - name: Sign the MSI
+        if: steps.cert.outputs.sign == 'true'
+        shell: pwsh
+        env:
+          PFX_PASSWORD: ${{ secrets.CODESIGN_PFX_PASSWORD }}
+        run: |
+          Get-ChildItem $env:OUT_DIR -Filter *.msi | ForEach-Object {
+            signtool sign /fd sha256 /f $env:PFX_PATH /p $env:PFX_PASSWORD /tr http://timestamp.digicert.com /td sha256 /d "DaroCloud" /du https://darocloud.com $_.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Checksums and public certificate
+        shell: pwsh
+        run: |
+          Get-ChildItem $env:OUT_DIR -Filter *.msi | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Set-Content "$env:OUT_DIR\SHA256SUMS.txt" -Encoding ascii
+          $installer = Get-Content "branding-repo\install\DaroCloud-Desktop.ps1" -Raw
+          $cer = "branding-repo\certs\DaroCloud-codesign.cer"
+          if ("${{ steps.cert.outputs.sign }}" -eq "true" -and (Test-Path $cer)) {
+            Copy-Item $cer $env:OUT_DIR
+            $thumb = (New-Object System.Security.Cryptography.X509Certificates.X509Certificate2((Resolve-Path $cer).Path)).Thumbprint
+            $installer = $installer.Replace("__CERT_THUMBPRINT__", $thumb)
+          }
+          # UTF-8 with BOM for Windows PowerShell 5.1
+          [IO.File]::WriteAllText("$env:OUT_DIR\DaroCloud-Desktop.ps1", $installer, (New-Object System.Text.UTF8Encoding($true)))
+          Get-Content "$env:OUT_DIR\SHA256SUMS.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: darocloud-${{ env.RELEASE_TAG }}
+          path: ${{ env.OUT_DIR }}
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = @"
+          DaroCloud desktop app for Windows, built from Nextcloud desktop $env:UPSTREAM_TAG with DaroCloud branding.
+
+          Install (PowerShell as administrator): ``irm https://github.com/${{ github.repository }}/releases/latest/download/DaroCloud-Desktop.ps1 | iex``
+
+          Source: https://github.com/nextcloud/desktop/tree/$env:UPSTREAM_TAG plus the branding in this repository (GPL-2.0-or-later).
+          "@
+          $files = Get-ChildItem $env:OUT_DIR | ForEach-Object { $_.FullName }
+          gh release create $env:RELEASE_TAG @files --repo "${{ github.repository }}" --title "DaroCloud $($env:RELEASE_TAG.TrimStart('v'))" --notes $notes --target "${{ github.sha }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

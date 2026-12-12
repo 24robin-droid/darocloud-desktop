@@ -1,0 +1,8 @@
+<Application xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'>
+  <VisualElements
+	BackgroundColor="#4B2A7B"
+	ForegroundText="light"
+	ShowNameOnSquare150x150Logo="on"
+	Square150x150Logo="visualelements\150-DaroCloud-w10startmenu.png"
+	Square70x70Logo="visualelements\70-DaroCloud-w10startmenu.png"/>
+</Application>
