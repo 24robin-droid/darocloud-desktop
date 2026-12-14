@@ -192,7 +192,9 @@ jobs:
           $extra = @()
           if ($png2ico) { $extra += "-DPng2Ico_EXECUTABLE=$($png2ico.FullName)" } else { Write-Warning "png2ico not found; icons may be missing from the exe" }
           $buildNo = "${{ github.run_number }}"
+          # Force MSVC: Craft puts its own clang++ on PATH first, but the MSVC flags in the project need cl.
           cmake -S $env:SRC -B $env:BUILD_DIR -G Ninja `
+            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
             -DCMAKE_BUILD_TYPE=RelWithDebInfo `
             "-DCMAKE_INSTALL_PREFIX=$env:INSTALL_DIR" `
             "-DCMAKE_PREFIX_PATH=$env:CRAFT_ROOT" `
