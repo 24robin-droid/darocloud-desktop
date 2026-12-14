@@ -13,8 +13,9 @@
 #>
 $ErrorActionPreference = "Stop"
 $Repo = "24robin-droid/darocloud-desktop"
-# Filled in by the release workflow; empty = trust the certificate from the same release.
-$ExpectedThumbprint = "__CERT_THUMBPRINT__"
+# Pinned DaroCloud code-signing certificate (made 14 Dec 2026, valid until 2036-12-14).
+# A new certificate means changing this line on purpose.
+$ExpectedThumbprint = "2FF447F956E4C60384250CE7940B1470041B046B"
 if ($ExpectedThumbprint -like "__*") { $ExpectedThumbprint = "" }
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
