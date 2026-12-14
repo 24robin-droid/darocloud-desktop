@@ -22,6 +22,10 @@ on:
         description: "Build even when a release for this upstream tag exists"
         type: boolean
         default: false
+      publish:
+        description: "Publish a GitHub release (off = only an Actions artifact, for testing)"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -308,6 +312,7 @@ jobs:
           path: ${{ env.OUT_DIR }}
 
       - name: Publish release
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.publish == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
