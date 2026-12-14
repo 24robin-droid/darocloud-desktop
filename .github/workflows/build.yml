@@ -175,8 +175,13 @@ jobs:
           New-Item -ItemType Directory -Force "$wix\bin" | Out-Null
           Invoke-WebRequest -Uri "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip" -OutFile "$env:RUNNER_TEMP\wix.zip"
           Expand-Archive "$env:RUNNER_TEMP\wix.zip" -DestinationPath "$wix\bin" -Force
+          # NCMsiHelper expects the installed layout: %WIX%\SDK\VS2017\inc and \lib
+          New-Item -ItemType Directory -Force "$wix\SDK\VS2017" | Out-Null
+          Copy-Item "$wix\bin\sdk\inc" "$wix\SDK\VS2017\inc" -Recurse -Force
+          Copy-Item "$wix\bin\sdk\vs2017\lib" "$wix\SDK\VS2017\lib" -Recurse -Force
+          if (-not (Test-Path "$wix\SDK\VS2017\inc\wcautil.h")) { throw "WiX SDK headers missing" }
           "WIX=$wix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "WIX_SDK_PATH=$wix\bin\sdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "WIX_SDK_PATH=$wix\SDK\VS2017" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "C:\Program Files\Inkscape\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "$env:CRAFT_ROOT\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "$env:CRAFT_ROOT\dev-utils\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
