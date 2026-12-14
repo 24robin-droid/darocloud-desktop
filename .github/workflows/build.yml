@@ -253,7 +253,14 @@ jobs:
         run: |
           if (-not $env:PFX_B64) { Write-Warning "No CODESIGN_PFX_BASE64 secret: the build stays unsigned."; "sign=false" >> $env:GITHUB_OUTPUT; exit 0 }
           $pfx = "$env:RUNNER_TEMP\codesign.pfx"
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64))
+          # Tolerate line breaks, spaces or a BOM from copy/paste or `gh secret set < file`
+          $b64 = $env:PFX_B64 -replace '[^A-Za-z0-9+/=]', ''
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($b64))
+          $c = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfx, $env:PFX_PASSWORD)
+          if (-not $c.HasPrivateKey) { throw "The pfx in CODESIGN_PFX_BASE64 has no private key" }
+          $want = (New-Object System.Security.Cryptography.X509Certificates.X509Certificate2((Resolve-Path "branding-repo\certs\DaroCloud-codesign.cer").Path)).Thumbprint
+          if ($c.Thumbprint -ne $want) { throw "Signing certificate $($c.Thumbprint) does not match certs\DaroCloud-codesign.cer ($want)" }
+          Write-Host "Signing with $($c.Subject), thumbprint $($c.Thumbprint)"
           "PFX_PATH=$pfx" >> $env:GITHUB_ENV
           "sign=true" >> $env:GITHUB_OUTPUT
 
