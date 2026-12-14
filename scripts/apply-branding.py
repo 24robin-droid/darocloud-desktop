@@ -23,7 +23,8 @@ STRINGS = {
     "APPLICATION_EXECUTABLE": "darocloud",
     "APPLICATION_DOMAIN": "darocloud.com",
     "APPLICATION_VENDOR": "Aegis ICT",
-    "APPLICATION_UPDATE_URL": "",
+    # Must not be empty: config.h uses #cmakedefine, and theme.cpp needs the macro. The updater is off.
+    "APPLICATION_UPDATE_URL": "https://darocloud.com/desktop-app/",
     "APPLICATION_HELP_URL": "https://darocloud.com",
     "APPLICATION_SERVER_URL": "https://darocloud.com",
     "APPLICATION_REV_DOMAIN": "com.darocloud.desktopclient",
