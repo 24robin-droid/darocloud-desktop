@@ -287,10 +287,13 @@ jobs:
         shell: cmd
         run: |
           cd /d "%INSTALL_DIR%\msi"
-          call make-msi.bat "%COLLECT_DIR%"
+          rem make-msi.bat ends with "exit 0" (not "exit /b"), so it runs in its own cmd
+          cmd /c make-msi.bat "%COLLECT_DIR%"
           if errorlevel 1 exit /b 1
+          dir *.msi
           if not exist "%OUT_DIR%" mkdir "%OUT_DIR%"
           for %%f in (*.msi) do copy /y "%%f" "%OUT_DIR%\DaroCloud-%RELEASE_TAG:~1%-x64.msi"
+          if not exist "%OUT_DIR%\DaroCloud-%RELEASE_TAG:~1%-x64.msi" exit /b 1
 
       - name: Sign the MSI
         if: steps.cert.outputs.sign == 'true'
