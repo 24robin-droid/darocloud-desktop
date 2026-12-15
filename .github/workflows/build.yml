@@ -245,6 +245,9 @@ jobs:
           Copy-Item "$env:VCToolsRedistDir\x64\Microsoft.VC143.CRT\*" $c -Force
           if (Test-Path "$env:VCToolsRedistDir\x64\Microsoft.VC143.OpenMP") { Copy-Item "$env:VCToolsRedistDir\x64\Microsoft.VC143.OpenMP\*" $c -Force }
           Remove-Item "$c\vc*redist*.exe" -Force -ErrorAction SilentlyContinue
+          # Debug symbols stay out of the installer (kept as a separate artifact below)
+          New-Item -ItemType Directory -Force "${{ github.workspace }}\symbols" | Out-Null
+          Get-ChildItem $c -Recurse -Filter *.pdb | Move-Item -Destination "${{ github.workspace }}\symbols" -Force
           if (-not (Test-Path "$c\darocloud.exe")) { throw "darocloud.exe missing from the collect folder" }
           Get-ChildItem $c | Select-Object Name, Length | Format-Table -AutoSize | Out-String -Width 200
 
@@ -336,6 +339,12 @@ jobs:
         with:
           name: darocloud-${{ env.RELEASE_TAG }}
           path: ${{ env.OUT_DIR }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: symbols-${{ env.RELEASE_TAG }}
+          path: ${{ github.workspace }}\symbols
+          retention-days: 90
 
       - name: Publish release
         if: github.event_name != 'workflow_dispatch' || github.event.inputs.publish == 'true'
